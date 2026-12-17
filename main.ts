@@ -175,14 +175,18 @@ await runBars({
       // 5b. Emit buys next. Sell proceeds from this same reply do not fund buys.
       if (rel < LAST_BUY_BAR) {
         for (const pick of picks) {
-          if (orders.length >= maxOrders) break;
+          if (orders.length >= maxOrders || remainingCash < buyFloor) break;
           const symbol = pick.symbol;
+          // At most one order per symbol per reply, so weightRoom(symbol) is never double-spent.
           if (orderedSymbols.has(symbol)) continue;
 
           const pos = state.positions.get(symbol);
           const currentValue = pos && pos.qty > 0n ? state.value(symbol, pos.qty) : 0n;
           const targetValue = weightToQuote(targetWeight, state.equity);
 
+          // Check the unclamped shortfall against tradeThreshold, then clamp by remaining cash
+          // and exact bigint weightRoom (guards against float rounding on capWeight), finally
+          // skipping if the resulting notional falls below buyFloor (max(MIN_TRADE_USDC, min_notional)).
           if (targetValue > currentValue && targetValue - currentValue > tradeThreshold) {
             let notional = targetValue - currentValue;
             if (notional > remainingCash) notional = remainingCash;
@@ -209,29 +213,32 @@ await runBars({
     // duplicating any symbol already ordered on this bar.
     if (rel >= FILLER_START_BAR && rel < FILLER_END_BAR && filledCount < TARGET_FILLS) {
       if (rel % 2 === 0) {
-        for (const symbol of universe) {
-          if (orders.length >= maxOrders) break;
-          if (orderedSymbols.has(symbol)) continue;
-          const pos = state.positions.get(symbol);
-          if (pos !== undefined && pos.qty > 0n) continue;
-          if (state.close(symbol) === null) continue;
+        const availableCash = remainingCash < state.cash ? remainingCash : state.cash;
+        if (availableCash > 0n && availableCash >= minNotional) {
+          for (const symbol of universe) {
+            if (orders.length >= maxOrders) break;
+            if (orderedSymbols.has(symbol)) continue;
+            const pos = state.positions.get(symbol);
+            if (pos !== undefined && pos.qty > 0n) continue;
+            if (state.close(symbol) === null) continue;
 
-          let notional = BigInt(FILLER_USDC) * QUOTE_UNIT;
-          if (notional > remainingCash) notional = remainingCash;
-          const room = state.weightRoom(symbol);
-          if (notional > room) notional = room;
+            let notional = BigInt(FILLER_USDC) * QUOTE_UNIT;
+            if (notional > availableCash) notional = availableCash;
+            const room = state.weightRoom(symbol);
+            if (notional > room) notional = room;
 
-          if (notional > 0n && notional >= minNotional) {
-            orders.push({
-              side: 'buy',
-              symbol,
-              notional_quote_units: notional,
-              max_slippage_bps: MAX_SLIPPAGE_BPS,
-            });
-            remainingCash -= notional;
-            orderedSymbols.add(symbol);
-            fillerSymbols.add(symbol);
-            break;
+            if (notional > 0n && notional >= minNotional) {
+              orders.push({
+                side: 'buy',
+                symbol,
+                notional_quote_units: notional,
+                max_slippage_bps: MAX_SLIPPAGE_BPS,
+              });
+              remainingCash -= notional;
+              orderedSymbols.add(symbol);
+              fillerSymbols.add(symbol);
+              break;
+            }
           }
         }
       } else {
